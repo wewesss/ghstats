@@ -1,4 +1,4 @@
-name: ghstats
+name: 'ghstats - GitHub Statistics'
 description: Collect GitHub statistics and render the stats cards (JSON and SVG) for a profile README.
 author: wewesss
 branding:

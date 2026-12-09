@@ -83,10 +83,11 @@ func Collect(ctx context.Context, opts Options) (snapshot.Snapshot, error) {
 		Errors:        []snapshot.RepoError{},
 	}
 
-	repos, pending, err := c.fetchRepos(ctx, &snap.Viewer)
+	repos, pending, orgErrs, err := c.fetchRepos(ctx, &snap.Viewer)
 	if err != nil {
 		return snapshot.Snapshot{}, err
 	}
+	snap.Errors = appendErrors(snap.Errors, orgErrs)
 
 	releaseErrs, err := c.fetchReleases(ctx, repos, pending)
 	if err != nil {
@@ -120,10 +121,30 @@ type pendingReleases struct {
 	cursor string
 }
 
-func (c *collector) fetchRepos(ctx context.Context, viewer *snapshot.Viewer) ([]snapshot.Repo, []pendingReleases, error) {
-	repos := []snapshot.Repo{}
-	var pending []pendingReleases
-	seen := map[string]bool{}
+type repoSet struct {
+	repos   []snapshot.Repo
+	pending []pendingReleases
+	seen    map[string]bool
+}
+
+func (s *repoSet) add(n apiRepo) {
+	if s.seen[n.ID] {
+		return
+	}
+	s.seen[n.ID] = true
+	s.repos = append(s.repos, toRepo(n))
+	if n.Releases.PageInfo.HasNextPage {
+		s.pending = append(s.pending, pendingReleases{repo: len(s.repos) - 1, cursor: n.Releases.PageInfo.EndCursor})
+	}
+}
+
+func rateLimitErr(resetAt time.Time) error {
+	return fmt.Errorf("collect: rate limit exhausted: %w",
+		&ghapi.RateLimitError{ResetAt: resetAt, RetryAfter: max(time.Until(resetAt), 0)})
+}
+
+func (c *collector) fetchRepos(ctx context.Context, viewer *snapshot.Viewer) ([]snapshot.Repo, []pendingReleases, []*snapshot.RepoError, error) {
+	set := &repoSet{repos: []snapshot.Repo{}, seen: map[string]bool{}}
 	cursor := ""
 	for {
 		vars := map[string]any{"aff": c.affiliation, "cursor": nil}
@@ -132,7 +153,7 @@ func (c *collector) fetchRepos(ctx context.Context, viewer *snapshot.Viewer) ([]
 		}
 		var page reposResponse
 		if err := c.gql.Do(ctx, reposQuery, vars, &page); err != nil {
-			return nil, nil, fmt.Errorf("collect: repositories: %w", sanitize(err))
+			return nil, nil, nil, fmt.Errorf("collect: repositories: %w", sanitize(err))
 		}
 		*viewer = snapshot.Viewer{
 			Login:     page.Viewer.Login,
@@ -140,14 +161,7 @@ func (c *collector) fetchRepos(ctx context.Context, viewer *snapshot.Viewer) ([]
 			Following: page.Viewer.Following.TotalCount,
 		}
 		for _, n := range page.Viewer.Repositories.Nodes {
-			if seen[n.ID] {
-				continue
-			}
-			seen[n.ID] = true
-			repos = append(repos, toRepo(n))
-			if n.Releases.PageInfo.HasNextPage {
-				pending = append(pending, pendingReleases{repo: len(repos) - 1, cursor: n.Releases.PageInfo.EndCursor})
-			}
+			set.add(n)
 		}
 
 		info := page.Viewer.Repositories.PageInfo
@@ -155,11 +169,20 @@ func (c *collector) fetchRepos(ctx context.Context, viewer *snapshot.Viewer) ([]
 			break
 		}
 		if rl := page.RateLimit; rl != nil && rl.Remaining == 0 {
-			return nil, nil, fmt.Errorf("collect: rate limit exhausted: %w",
-				&ghapi.RateLimitError{ResetAt: rl.ResetAt, RetryAfter: max(time.Until(rl.ResetAt), 0)})
+			return nil, nil, nil, rateLimitErr(rl.ResetAt)
 		}
 		cursor = info.EndCursor
 	}
+
+	var orgErrs []*snapshot.RepoError
+	if slices.Contains(c.affiliation, "ORGANIZATION_MEMBER") {
+		var err error
+		orgErrs, err = c.fetchOrgRepos(ctx, set)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	repos, pending := set.repos, set.pending
 
 	order := make([]int, len(repos))
 	for i := range order {
@@ -177,7 +200,76 @@ func (c *collector) fetchRepos(ctx context.Context, viewer *snapshot.Viewer) ([]
 	for i := range pending {
 		pending[i].repo = rank[pending[i].repo]
 	}
-	return sorted, pending, nil
+	return sorted, pending, orgErrs, nil
+}
+
+// viewer.repositories with ORGANIZATION_MEMBER misses most repositories of
+// the viewer's organizations, so each organization is listed directly; only
+// repositories the viewer can push to count, which keeps read-only
+// memberships (a large company org) out of the languages.
+func (c *collector) fetchOrgRepos(ctx context.Context, set *repoSet) ([]*snapshot.RepoError, error) {
+	var logins []string
+	cursor := ""
+	for {
+		var page orgsResponse
+		if err := c.gql.Do(ctx, orgsQuery, map[string]any{"cursor": nullable(cursor)}, &page); err != nil {
+			err = sanitize(err)
+			if isFatal(ctx, err) {
+				return nil, fmt.Errorf("collect: organizations: %w", err)
+			}
+			return []*snapshot.RepoError{{Stage: "organizations", Message: err.Error()}}, nil
+		}
+		for _, o := range page.Viewer.Organizations.Nodes {
+			logins = append(logins, o.Login)
+		}
+		info := page.Viewer.Organizations.PageInfo
+		if !info.HasNextPage || info.EndCursor == "" || info.EndCursor == cursor {
+			break
+		}
+		cursor = info.EndCursor
+	}
+
+	var errs []*snapshot.RepoError
+	for _, login := range logins {
+		cursor := ""
+		for {
+			var page orgReposResponse
+			vars := map[string]any{"login": login, "cursor": nullable(cursor)}
+			if err := c.gql.Do(ctx, orgReposQuery, vars, &page); err != nil {
+				err = sanitize(err)
+				if isFatal(ctx, err) {
+					return nil, fmt.Errorf("collect: organization repositories: %w", err)
+				}
+				errs = append(errs, &snapshot.RepoError{Repo: login, Stage: "organization", Message: err.Error()})
+				break
+			}
+			if page.Organization == nil {
+				break
+			}
+			for _, n := range page.Organization.Repositories.Nodes {
+				switch n.ViewerPermission {
+				case "ADMIN", "MAINTAIN", "WRITE":
+					set.add(n)
+				}
+			}
+			info := page.Organization.Repositories.PageInfo
+			if !info.HasNextPage || info.EndCursor == "" || info.EndCursor == cursor {
+				break
+			}
+			if rl := page.RateLimit; rl != nil && rl.Remaining == 0 {
+				return nil, rateLimitErr(rl.ResetAt)
+			}
+			cursor = info.EndCursor
+		}
+	}
+	return errs, nil
+}
+
+func nullable(cursor string) any {
+	if cursor == "" {
+		return nil
+	}
+	return cursor
 }
 
 func toRepo(n apiRepo) snapshot.Repo {

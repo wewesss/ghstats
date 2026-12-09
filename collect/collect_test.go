@@ -23,6 +23,8 @@ type fake struct {
 	t             *testing.T
 	repoPages     map[string]map[string]any
 	releasePages  map[string]map[string]any
+	orgs          []string
+	orgRepoPages  map[string]map[string]any
 	trafficStatus map[string]int
 	trafficDelay  time.Duration
 	rateLimited   bool
@@ -58,6 +60,22 @@ func (f *fake) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	cursor, _ := req.Variables["cursor"].(string)
 	var data any
 	switch {
+	case strings.Contains(req.Query, "organization(login"):
+		login, _ := req.Variables["login"].(string)
+		page, ok := f.orgRepoPages[login+"|"+cursor]
+		if !ok {
+			f.t.Errorf("unexpected org page %q %q", login, cursor)
+		}
+		data = page
+	case strings.Contains(req.Query, "organizations("):
+		nodes := []any{}
+		for _, o := range f.orgs {
+			nodes = append(nodes, map[string]any{"login": o})
+		}
+		data = map[string]any{"viewer": map[string]any{"organizations": map[string]any{
+			"pageInfo": map[string]any{"hasNextPage": false},
+			"nodes":    nodes,
+		}}}
 	case strings.Contains(req.Query, "viewer"):
 		page, ok := f.repoPages[cursor]
 		if !ok {
@@ -245,6 +263,62 @@ func TestCollectPagesDedupAndSort(t *testing.T) {
 	a := snap.Repos[0]
 	if a.Stars != 3 || a.Forks != 1 || a.Owner != "me" || len(a.Languages) != 1 || a.Languages[0].Bytes != 1000 {
 		t.Fatalf("repo a = %+v", a)
+	}
+}
+
+func orgRepoPage(hasNext bool, endCursor string, nodes ...map[string]any) map[string]any {
+	pi := map[string]any{"hasNextPage": hasNext}
+	if hasNext {
+		pi["endCursor"] = endCursor
+	}
+	return map[string]any{"organization": map[string]any{
+		"repositories": map[string]any{"pageInfo": pi, "nodes": nodes},
+	}}
+}
+
+func withPermission(n map[string]any, perm string) map[string]any {
+	n["viewerPermission"] = perm
+	return n
+}
+
+func TestCollectListsWritableOrganizationRepositories(t *testing.T) {
+	f := newFake(t)
+	f.orgs = []string{"org", "big"}
+	f.orgRepoPages = map[string]map[string]any{
+		"org|": orgRepoPage(true, "o1",
+			withPermission(repoNode("R_4", "org/z", nil), "ADMIN"),
+			withPermission(repoNode("R_5", "org/private", nil), "WRITE"),
+		),
+		"org|o1": orgRepoPage(false, "",
+			withPermission(repoNode("R_6", "org/maintained", nil), "MAINTAIN"),
+			withPermission(repoNode("R_7", "org/readonly", nil), "READ"),
+		),
+		"big|": orgRepoPage(false, "",
+			withPermission(repoNode("R_8", "big/engine", nil), "READ"),
+			withPermission(repoNode("R_9", "big/triaged", nil), "TRIAGE"),
+		),
+	}
+	snap, err := run(t, f, collect.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(names(snap), ","), "me/a,me/b,me/c,org/maintained,org/private,org/z"; got != want {
+		t.Fatalf("repos = %s, want %s", got, want)
+	}
+	if len(snap.Repos[1].Releases) != 4 {
+		t.Fatalf("me/b releases = %d, want 4", len(snap.Repos[1].Releases))
+	}
+}
+
+func TestCollectSkipsOrganizationsWithoutMemberAffiliation(t *testing.T) {
+	f := newFake(t)
+	f.orgs = []string{"org"}
+	snap, err := run(t, f, collect.Options{Affiliations: []string{"OWNER"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(names(snap), ","), "me/a,me/b,me/c,org/z"; got != want {
+		t.Fatalf("repos = %s, want %s", got, want)
 	}
 }
 

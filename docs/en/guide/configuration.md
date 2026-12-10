@@ -39,12 +39,29 @@ How the language shares are computed and displayed.
 | `languages.hidden_share` | `other` | What happens to the share of hidden languages: `other` folds it into the Other entry, `renormalize` rescales the visible shares so they sum to 1. |
 | `languages.max_visible` | `6` | Languages shown before the rest is folded into Other. `0` is unlimited. |
 | `languages.other_label` | `Other` | Label of the folded entry. Must not be empty. |
+| `languages.custom` | empty | List of languages GitHub does not detect, each with a `name` and the `extensions` (each starting with `.`) that identify it. Names are unique, case-insensitive. See [Custom languages](#custom-languages). |
 
 ### Raw and adjusted
 
 In `raw` mode the shares are the bytes of code GitHub reports for each language, as they are. In `adjusted` mode each language is first multiplied by its weight in `languages.weights`, and each repository by its weight in `scope.repo_weights`, then the shares are computed. Use it to lower a language that is mostly generated or vendored (a weight of `0.35` counts 35 percent of the bytes) or to drop one entirely (`0`).
 
 `stats.json` keeps the raw and the adjusted shares side by side.
+
+### Custom languages
+
+GitHub only reports the languages its Linguist library knows. `languages.custom` adds the others: the collector reads the file tree of the default branch of every collected repository and adds the size of the files whose extension matches (case-insensitive) to the language of that name. If GitHub already reports a language with that name, the bytes are added to it. The result goes through the weights, `hide` and the colors like any other language.
+
+```yaml
+languages:
+  custom:
+    - name: Lur
+      extensions: [.lur]
+```
+
+- The collector makes one tree request per repository, and only when `custom` is not empty; without it no extra call is made. `ghstats collect --config <file>` reads the setting (the Action passes the config file when it exists).
+- The `.gitattributes` at the root of the repository is respected, as Linguist does: a file marked `linguist-documentation`, `linguist-vendored` or `linguist-generated` (set, or `=true`) is not counted. A pattern without `/` matches the file name at any depth, `**/` matches zero or more directories, `/**` matches everything below, `*` and `?` do not cross a `/`, the last matching line wins, and `-attr` or `!attr` turns the attribute off.
+- When GitHub truncates the tree of a very large repository, or the request fails, the repository keeps its GitHub languages and a `custom-languages` error is added to the snapshot.
+- With the `github` palette, a language GitHub has no color for gets a stable color derived from its name; set one with `render.languages.colors`.
 
 ## distribution
 

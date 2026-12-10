@@ -711,7 +711,7 @@ func (rd *renderer) history(p, channel, name string) string {
 	if pl != nil {
 		title = pl.label
 	}
-	s.WriteString(label(22, title, th, ""))
+	s.WriteString(label(22, esc(title), th, ""))
 	s.WriteString(txt(width-24, 22, fmt.Sprintf(`%s <tspan fill="%s">last 14d</tspan>`, esc(rd.metric(channel, report.WindowLast14Days)), th.muted),
 		topt{fill: th.fg, size: 11, mono: true, anchor: "end"}))
 	if pl == nil {

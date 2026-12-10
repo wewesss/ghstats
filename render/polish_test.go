@@ -89,6 +89,29 @@ func TestHistoryTrimsYoungHistories(t *testing.T) {
 	}
 }
 
+func TestHistoryEscapesTrendDates(t *testing.T) {
+	cfg := config.DefaultRender()
+	cfg.Blocks = []config.Block{{Name: "history", Variants: []string{"views"}}}
+	cfg.Motion = false
+	const bad = `</text><script>alert(1)</script>`
+
+	r := historyReport(padded(26, 1, 2, 3), padded(28, 1))
+	r.Trends[0].Weeks[23].Start = bad
+	svg := renderSVG(t, r, cfg, render.Dark)
+	assertWellFormed(t, svg)
+	if strings.Contains(svg, "<script") {
+		t.Fatal("week start not escaped")
+	}
+
+	r = historyReport(padded(26, 3, 4), padded(28, 1, 2, 3))
+	r.Trends[0].Days[25].Day = bad
+	svg = renderSVG(t, r, cfg, render.Dark)
+	assertWellFormed(t, svg)
+	if strings.Contains(svg, "<script") {
+		t.Fatal("day not escaped")
+	}
+}
+
 func TestShiftDroppedWhenRawEqualsAdjusted(t *testing.T) {
 	r := sample.Report()
 	r.Languages.Display = r.Languages.Raw

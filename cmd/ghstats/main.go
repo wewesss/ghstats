@@ -134,6 +134,7 @@ func runCollect(args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("collect", stderr)
 	out := fs.String("out", "data/snapshots", "directory receiving the snapshot file")
 	histPath := fs.String("history", "data/history.json", "traffic history file, updated in place")
+	cfgPath := fs.String("config", "", "configuration file read for languages.custom (defaults when omitted)")
 	noTraffic := fs.Bool("no-traffic", false, "skip the traffic API calls")
 	concurrency := fs.Int("concurrency", 0, "parallel API requests (0 uses the default)")
 	keep := fs.Int("keep", 0, "snapshots kept in --out (0 keeps them all)")
@@ -147,6 +148,11 @@ func runCollect(args []string, stdout, stderr io.Writer) error {
 		return usageError{"--keep must be >= 0"}
 	}
 
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+
 	token := os.Getenv("GHSTATS_TOKEN")
 	if token == "" {
 		token = os.Getenv("GITHUB_TOKEN")
@@ -158,12 +164,13 @@ func runCollect(args []string, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	snap, err := collect.Collect(ctx, collect.Options{
-		Token:       token,
-		GraphQLURL:  os.Getenv("GHSTATS_GRAPHQL_URL"),
-		RESTURL:     os.Getenv("GHSTATS_REST_URL"),
-		Traffic:     !*noTraffic,
-		Concurrency: *concurrency,
-		Now:         clock,
+		Token:           token,
+		GraphQLURL:      os.Getenv("GHSTATS_GRAPHQL_URL"),
+		RESTURL:         os.Getenv("GHSTATS_REST_URL"),
+		Traffic:         !*noTraffic,
+		CustomLanguages: cfg.Languages.Custom,
+		Concurrency:     *concurrency,
+		Now:             clock,
 	})
 	if err != nil {
 		return err

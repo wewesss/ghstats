@@ -106,3 +106,24 @@ func TestCardsHidePartialShowsNAOnPartialMetrics(t *testing.T) {
 		t.Fatal("an observed count must stay visible")
 	}
 }
+
+func TestCardsDrawALanguageUnknownToGitHub(t *testing.T) {
+	rep := sample.Report()
+	rep.Languages.Display = append([]report.LangShare{{Name: "Lur", Bytes: 900000, Weighted: 900000, Share: .2}}, rep.Languages.Display...)
+	cfg := config.Default()
+	cfg.Render.Languages.Colors = config.Palette{Name: config.PaletteGitHub}
+	for _, variant := range []string{"bars", "iso", "cells", "treemap", "terminal"} {
+		t.Run(variant, func(t *testing.T) {
+			cfg.Render.Cards = []config.Card{{Name: "langs", Blocks: []config.Block{{Name: "languages", Variants: []string{variant}}}}}
+			files, err := render.Cards(rep, cfg, render.Dark)
+			if err != nil {
+				t.Fatal(err)
+			}
+			svg := files["langs-dark.svg"]
+			assertWellFormed(t, svg)
+			if !strings.Contains(svg, "Lur") {
+				t.Fatalf("%s card does not show the Lur language", variant)
+			}
+		})
+	}
+}

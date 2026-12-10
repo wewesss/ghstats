@@ -83,6 +83,7 @@ func TestDefaultValuesMatchDocs(t *testing.T) {
 		"languages.hidden_share":      d.Languages.HiddenShare,
 		"languages.max_visible":       fmt.Sprint(d.Languages.MaxVisible),
 		"languages.other_label":       d.Languages.OtherLabel,
+		"languages.custom":            emptyOr(d.Languages.Custom),
 		"distribution.release_assets": fmt.Sprint(d.Distribution.ReleaseAssets),
 		"distribution.clones":         fmt.Sprint(d.Distribution.Clones),
 		"distribution.views":          fmt.Sprint(d.Distribution.Views),
@@ -112,6 +113,24 @@ func TestParseKeepsDefaultsForMissingKeys(t *testing.T) {
 	}
 	if got.Languages.Mode != "adjusted" || got.Languages.MaxVisible != 0 || got.Languages.OtherLabel != "Other" || !got.Scope.IncludePrivate {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestParseCustomLanguages(t *testing.T) {
+	in := "version: 1\nlanguages:\n  custom:\n    - name: Lur\n      extensions: [.lur, .LU]\n    - name: Other\n      extensions: [.oth]\n"
+	got, err := config.Parse(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []config.CustomLanguage{{Name: "Lur", Extensions: []string{".lur", ".LU"}}, {Name: "Other", Extensions: []string{".oth"}}}
+	if !reflect.DeepEqual(got.Languages.Custom, want) {
+		t.Fatalf("custom = %+v, want %+v", got.Languages.Custom, want)
+	}
+	if def := config.Default(); def.Languages.Custom != nil {
+		t.Fatalf("default custom = %+v, want none", def.Languages.Custom)
+	}
+	if _, err := config.Parse(strings.NewReader("version: 1\nlanguages:\n  custom:\n    - name: Lur\n      extensions: [.lur]\n      color: red\n")); err == nil {
+		t.Fatal("unknown custom key must be rejected")
 	}
 }
 
@@ -152,6 +171,24 @@ func TestValidate(t *testing.T) {
 		{"bad hidden_share", func(c *config.Config) { c.Languages.HiddenShare = "drop" }, "languages.hidden_share"},
 		{"negative max_visible", func(c *config.Config) { c.Languages.MaxVisible = -1 }, "languages.max_visible"},
 		{"empty other_label", func(c *config.Config) { c.Languages.OtherLabel = "" }, "languages.other_label"},
+		{"custom language without name", func(c *config.Config) {
+			c.Languages.Custom = []config.CustomLanguage{{Name: " ", Extensions: []string{".lur"}}}
+		}, "languages.custom[0].name"},
+		{"custom language without extension", func(c *config.Config) {
+			c.Languages.Custom = []config.CustomLanguage{{Name: "Lur"}}
+		}, "languages.custom[0].extensions"},
+		{"custom extension without dot", func(c *config.Config) {
+			c.Languages.Custom = []config.CustomLanguage{{Name: "Lur", Extensions: []string{".lur", "lur"}}}
+		}, "languages.custom[0].extensions[1]"},
+		{"custom extension reduced to a dot", func(c *config.Config) {
+			c.Languages.Custom = []config.CustomLanguage{{Name: "Lur", Extensions: []string{"."}}}
+		}, "languages.custom[0].extensions[0]"},
+		{"duplicate custom name", func(c *config.Config) {
+			c.Languages.Custom = []config.CustomLanguage{
+				{Name: "Lur", Extensions: []string{".lur"}},
+				{Name: "lur", Extensions: []string{".lu"}},
+			}
+		}, "languages.custom[1].name"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

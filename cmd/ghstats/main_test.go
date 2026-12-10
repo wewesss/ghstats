@@ -26,6 +26,7 @@ var fixedNow = time.Date(2026, 11, 17, 9, 0, 0, 0, time.UTC)
 type apiFake struct {
 	rest      atomic.Int32
 	forbidden atomic.Bool
+	trees     atomic.Int32
 }
 
 func (f *apiFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -36,8 +37,9 @@ func (f *apiFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"id": id, "nameWithOwner": name, "owner": map[string]any{"login": owner},
 				"isPrivate": private, "isFork": false, "isArchived": false,
 				"stargazerCount": 3, "forkCount": 1,
-				"languages": map[string]any{"totalCount": 1, "edges": []any{map[string]any{"size": 1000, "node": map[string]any{"name": "Go"}}}},
-				"releases":  map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false}},
+				"defaultBranchRef": map[string]any{"name": "main"},
+				"languages":        map[string]any{"totalCount": 1, "edges": []any{map[string]any{"size": 1000, "node": map[string]any{"name": "Go"}}}},
+				"releases":         map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false}},
 			}
 		}
 		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
@@ -56,6 +58,11 @@ func (f *apiFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/repos/") && strings.HasSuffix(r.URL.Path, "/ghstats-data") {
 		fmt.Fprint(w, `{"name":"ghstats-data","private":true}`)
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/git/trees/main") {
+		f.trees.Add(1)
+		fmt.Fprint(w, `{"sha":"t","truncated":false,"tree":[{"path":"a.lur","type":"blob","size":300,"sha":"x"},{"path":"b.go","type":"blob","size":9,"sha":"y"}]}`)
 		return
 	}
 	f.rest.Add(1)
@@ -169,6 +176,63 @@ func TestCollectWritesSnapshotAndHistory(t *testing.T) {
 	}
 	if len(h2.Repos["R_1"].Views) != 1 {
 		t.Fatalf("history merge duplicated days: %+v", h2.Repos["R_1"].Views)
+	}
+}
+
+func TestCollectReadsCustomLanguagesFromConfig(t *testing.T) {
+	f := setup(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "ghstats.yaml")
+	if err := os.WriteFile(cfgPath, []byte("version: 1\nlanguages:\n  custom:\n    - name: Lur\n      extensions: [.lur]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := exec("collect", "--out", filepath.Join(dir, "s"), "--history", filepath.Join(dir, "h.json"), "--config", cfgPath)
+	if code != 0 {
+		t.Fatalf("code = %d, stderr = %q", code, stderr)
+	}
+	s, err := snapshot.ReadFile(strings.TrimSpace(stdout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range s.Repos {
+		var lur int64
+		for _, l := range r.Languages {
+			if l.Name == "Lur" {
+				lur = l.Bytes
+			}
+		}
+		if lur != 300 {
+			t.Fatalf("%s Lur bytes = %d, languages = %+v", r.NameWithOwner, lur, r.Languages)
+		}
+	}
+	if f.trees.Load() != 2 {
+		t.Fatalf("tree calls = %d, want 2", f.trees.Load())
+	}
+}
+
+func TestCollectWithoutConfigMakesNoTreeCall(t *testing.T) {
+	f := setup(t)
+	dir := t.TempDir()
+	if code, _, stderr := exec("collect", "--out", filepath.Join(dir, "s"), "--history", filepath.Join(dir, "h.json")); code != 0 {
+		t.Fatalf("code = %d, stderr = %q", code, stderr)
+	}
+	if f.trees.Load() != 0 {
+		t.Fatalf("tree calls = %d, want 0", f.trees.Load())
+	}
+}
+
+func TestCollectRejectsInvalidConfig(t *testing.T) {
+	setup(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "ghstats.yaml")
+	if err := os.WriteFile(cfgPath, []byte("version: 1\nlanguages:\n  custom:\n    - name: Lur\n      extensions: [lur]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{cfgPath, filepath.Join(dir, "missing.yaml")} {
+		code, _, stderr := exec("collect", "--out", filepath.Join(dir, "s"), "--history", filepath.Join(dir, "h.json"), "--config", path)
+		if code != 1 || stderr == "" {
+			t.Fatalf("--config %s: code = %d, stderr = %q", path, code, stderr)
+		}
 	}
 }
 

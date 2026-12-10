@@ -65,11 +65,15 @@ runs:
       env:
         GHSTATS_TOKEN: ${{ inputs.token }}
         DATA_DIR: ${{ inputs.data-dir }}
+        CONFIG: ${{ inputs.config }}
         TRAFFIC: ${{ inputs.traffic }}
         KEEP: ${{ inputs.keep-snapshots }}
       run: |
         set -euo pipefail
         args=(--out "$DATA_DIR/snapshots" --history "$DATA_DIR/history.json" --keep "$KEEP")
+        if [ -f "$CONFIG" ]; then
+          args+=(--config "$CONFIG")
+        fi
         if [ "$TRAFFIC" = "false" ]; then
           args+=(--no-traffic)
         fi

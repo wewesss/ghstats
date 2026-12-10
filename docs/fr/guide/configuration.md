@@ -39,12 +39,29 @@ Comment les parts de langages sont calculées et affichées.
 | `languages.hidden_share` | `other` | Ce que devient la part des langages masqués : `other` la fusionne dans l'entrée Other, `renormalize` remet les parts visibles à l'échelle pour que leur somme vaille 1. |
 | `languages.max_visible` | `6` | Langages affichés avant de regrouper le reste dans Other. `0` pour illimité. |
 | `languages.other_label` | `Other` | Libellé de l'entrée regroupée. Ne doit pas être vide. |
+| `languages.custom` | vide | Liste de langages que GitHub ne détecte pas, chacun avec un `name` et les `extensions` (chacune commençant par `.`) qui l'identifient. Les noms sont uniques, insensibles à la casse. Voir [Langages personnalisés](#langages-personnalisés). |
 
 ### Brut et ajusté
 
 En mode `raw`, les parts sont les octets de code que GitHub rapporte pour chaque langage, tels quels. En mode `adjusted`, chaque langage est d'abord multiplié par son poids dans `languages.weights`, et chaque dépôt par son poids dans `scope.repo_weights`, puis les parts sont calculées. Servez-vous-en pour réduire un langage surtout généré ou importé (un poids de `0.35` compte 35 pour cent des octets) ou pour l'écarter entièrement (`0`).
 
 `stats.json` garde côte à côte les parts brutes et les parts ajustées.
+
+### Langages personnalisés
+
+GitHub ne rapporte que les langages que sa bibliothèque Linguist connaît. `languages.custom` ajoute les autres : le collecteur lit l'arbre de fichiers de la branche par défaut de chaque dépôt collecté et ajoute la taille des fichiers dont l'extension correspond (sans tenir compte de la casse) au langage de ce nom. Si GitHub rapporte déjà un langage de ce nom, les octets s'y ajoutent. Le résultat passe par les poids, `hide` et les couleurs comme n'importe quel autre langage.
+
+```yaml
+languages:
+  custom:
+    - name: Lur
+      extensions: [.lur]
+```
+
+- Le collecteur fait une requête d'arbre par dépôt, et seulement quand `custom` n'est pas vide ; sans lui, aucun appel de plus. `ghstats collect --config <fichier>` lit ce réglage (l'Action passe le fichier de configuration quand il existe).
+- Le `.gitattributes` à la racine du dépôt est respecté, comme le fait Linguist : un fichier marqué `linguist-documentation`, `linguist-vendored` ou `linguist-generated` (posé, ou `=true`) n'est pas compté. Un motif sans `/` s'applique au nom du fichier à toute profondeur, `**/` correspond à zéro ou plusieurs dossiers, `/**` à tout ce qui est en dessous, `*` et `?` ne franchissent pas `/`, la dernière ligne qui correspond l'emporte, et `-attr` ou `!attr` désactive l'attribut.
+- Quand GitHub tronque l'arbre d'un très gros dépôt, ou que la requête échoue, le dépôt garde ses langages GitHub et une erreur `custom-languages` est ajoutée au snapshot.
+- Avec la palette `github`, un langage dont GitHub ne connaît pas la couleur reçoit une couleur stable dérivée de son nom ; fixez-en une avec `render.languages.colors`.
 
 ## distribution
 

@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-10
+
+### Added
+
+- `languages.custom`: counts languages GitHub does not detect. Each entry has a `name` and the `extensions` that identify it; `collect` reads the file tree of the default branch of every collected repository and adds the size of the matching files to the language of that name. The `.gitattributes` at the root of the repository is respected (`linguist-documentation`, `linguist-vendored` and `linguist-generated` files are not counted). Nothing is requested without `custom`.
+- `ghstats collect --config <file>` reads the configuration; the Action passes it when the file exists.
+
 ## [1.5.2] - 2026-12-10
 
 ### Fixed

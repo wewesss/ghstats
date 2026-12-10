@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-github/v93/github"
 
 	"github.com/wewesss/ghstats/collect"
+	"github.com/wewesss/ghstats/config"
 	"github.com/wewesss/ghstats/snapshot"
 )
 
@@ -28,7 +29,10 @@ type fake struct {
 	trafficStatus map[string]int
 	trafficDelay  time.Duration
 	rateLimited   bool
+	trees         map[string]map[string]any
+	blobs         map[string]string
 
+	treeCalls    atomic.Int32
 	graphQLCalls atomic.Int32
 	restCalls    atomic.Int32
 	inflight     atomic.Int32
@@ -108,6 +112,10 @@ func (f *fake) serveREST(w http.ResponseWriter, r *http.Request) {
 	time.Sleep(f.trafficDelay)
 
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) == 6 && parts[0] == "repos" && parts[3] == "git" {
+		f.serveGit(w, parts)
+		return
+	}
 	if len(parts) != 5 || parts[0] != "repos" || parts[3] != "traffic" {
 		f.t.Errorf("unexpected REST path %q", r.URL.Path)
 		http.NotFound(w, r)
@@ -133,20 +141,58 @@ func (f *fake) serveREST(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, `{"count":5,"uniques":2,%q:[%s]}`, parts[4], entry)
 }
 
+func (f *fake) serveGit(w http.ResponseWriter, parts []string) {
+	switch parts[4] {
+	case "trees":
+		f.treeCalls.Add(1)
+		tree, ok := f.trees[parts[1]+"/"+parts[2]+"|"+parts[5]]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"Not Found"}`)
+			return
+		}
+		json.NewEncoder(w).Encode(tree)
+	case "blobs":
+		content, ok := f.blobs[parts[5]]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"Not Found"}`)
+			return
+		}
+		fmt.Fprint(w, content)
+	default:
+		f.t.Errorf("unexpected git path %v", parts)
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func treePage(truncated bool, entries ...map[string]any) map[string]any {
+	nodes := []any{}
+	for _, e := range entries {
+		nodes = append(nodes, e)
+	}
+	return map[string]any{"sha": "t", "tree": nodes, "truncated": truncated}
+}
+
+func blobEntry(path string, size int) map[string]any {
+	return map[string]any{"path": path, "type": "blob", "size": size, "sha": "sha-" + path, "mode": "100644"}
+}
+
 func repoNode(id, name string, releases map[string]any) map[string]any {
 	owner, _, _ := strings.Cut(name, "/")
 	if releases == nil {
 		releases = releasePage(false, "")
 	}
 	return map[string]any{
-		"id":             id,
-		"nameWithOwner":  name,
-		"owner":          map[string]any{"login": owner},
-		"isPrivate":      false,
-		"isFork":         false,
-		"isArchived":     false,
-		"stargazerCount": 3,
-		"forkCount":      1,
+		"id":               id,
+		"nameWithOwner":    name,
+		"owner":            map[string]any{"login": owner},
+		"isPrivate":        false,
+		"isFork":           false,
+		"isArchived":       false,
+		"stargazerCount":   3,
+		"forkCount":        1,
+		"defaultBranchRef": map[string]any{"name": "main"},
 		"languages": map[string]any{
 			"totalCount": 1,
 			"edges":      []any{map[string]any{"size": 1000, "node": map[string]any{"name": "Go"}}},
@@ -599,6 +645,211 @@ func TestCollectGraphQLFailureCarriesNoRepositoryName(t *testing.T) {
 	_, err = collectLeak(t, h, collect.Options{GraphQLURL: "/graphql/alice/" + secretRepo})
 	if err == nil {
 		t.Fatal("want an error")
+	}
+	assertNoRepoName(t, err.Error())
+}
+
+func langBytes(r snapshot.Repo) map[string]int64 {
+	out := map[string]int64{}
+	for _, l := range r.Languages {
+		out[l.Name] += l.Bytes
+	}
+	return out
+}
+
+func repoByName(t *testing.T, s snapshot.Snapshot, name string) snapshot.Repo {
+	t.Helper()
+	for _, r := range s.Repos {
+		if r.NameWithOwner == name {
+			return r
+		}
+	}
+	t.Fatalf("repository %s not collected", name)
+	return snapshot.Repo{}
+}
+
+var lurLanguage = []config.CustomLanguage{{Name: "Lur", Extensions: []string{".lur"}}}
+
+func TestCollectCustomLanguagesSumsMatchingFiles(t *testing.T) {
+	f := newFake(t)
+	f.trees = map[string]map[string]any{
+		"me/a|main": treePage(false,
+			blobEntry("src/a.lur", 100),
+			blobEntry("b.LUR", 50),
+			blobEntry("main.go", 7),
+			map[string]any{"path": "dir.lur", "type": "tree", "sha": "d"},
+		),
+		"me/b|main":  treePage(false, blobEntry("main.go", 7)),
+		"me/c|main":  treePage(false),
+		"org/z|main": treePage(false, blobEntry("x.lur", 5)),
+	}
+	snap, err := run(t, f, collect.Options{CustomLanguages: lurLanguage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Errors) != 0 {
+		t.Fatalf("errors = %+v", snap.Errors)
+	}
+	if got := langBytes(repoByName(t, snap, "me/a")); got["Lur"] != 150 || got["Go"] != 1000 || len(got) != 2 {
+		t.Fatalf("me/a languages = %v", got)
+	}
+	if got := langBytes(repoByName(t, snap, "me/b")); len(got) != 1 {
+		t.Fatalf("me/b languages = %v", got)
+	}
+	if got := langBytes(repoByName(t, snap, "org/z")); got["Lur"] != 5 {
+		t.Fatalf("org/z languages = %v", got)
+	}
+	if got := f.treeCalls.Load(); got != 4 {
+		t.Fatalf("tree calls = %d, want 4", got)
+	}
+}
+
+func TestCollectCustomLanguageAddsToExistingEntry(t *testing.T) {
+	f := newFake(t)
+	f.trees = map[string]map[string]any{
+		"me/a|main":  treePage(false, blobEntry("gen.go", 30)),
+		"me/b|main":  treePage(false),
+		"me/c|main":  treePage(false),
+		"org/z|main": treePage(false),
+	}
+	langs := []config.CustomLanguage{{Name: "Go", Extensions: []string{".go"}}}
+	snap, err := run(t, f, collect.Options{CustomLanguages: langs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := repoByName(t, snap, "me/a")
+	if len(a.Languages) != 1 || a.Languages[0].Name != "Go" || a.Languages[0].Bytes != 1030 {
+		t.Fatalf("me/a languages = %+v", a.Languages)
+	}
+}
+
+func TestCollectCustomLanguagesHonourGitattributes(t *testing.T) {
+	f := newFake(t)
+	f.trees = map[string]map[string]any{
+		"me/a|main": treePage(false,
+			blobEntry(".gitattributes", 1),
+			blobEntry("keep.lur", 10),
+			blobEntry("vendor/v.lur", 20),
+			blobEntry("docs/deep/d.lur", 40),
+			blobEntry("gen.lur", 80),
+			blobEntry("src/restored.lur", 160),
+		),
+		"me/b|main":  treePage(false),
+		"me/c|main":  treePage(false),
+		"org/z|main": treePage(false),
+	}
+	f.blobs = map[string]string{
+		"sha-.gitattributes": "# comment\nvendor/** linguist-vendored\ndocs/** linguist-documentation=true\n/gen.lur linguist-generated\nsrc/*.lur linguist-vendored\nsrc/*.lur -linguist-vendored\n",
+	}
+	snap, err := run(t, f, collect.Options{CustomLanguages: lurLanguage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := langBytes(repoByName(t, snap, "me/a"))["Lur"]; got != 10+160 {
+		t.Fatalf("Lur bytes = %d, want %d", got, 10+160)
+	}
+}
+
+func TestCollectCustomLanguagesWithoutGitattributesCountsEverything(t *testing.T) {
+	f := newFake(t)
+	f.trees = map[string]map[string]any{
+		"me/a|main":  treePage(false, blobEntry("vendor/v.lur", 20), blobEntry("a.lur", 1)),
+		"me/b|main":  treePage(false),
+		"me/c|main":  treePage(false),
+		"org/z|main": treePage(false),
+	}
+	snap, err := run(t, f, collect.Options{CustomLanguages: lurLanguage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := langBytes(repoByName(t, snap, "me/a"))["Lur"]; got != 21 {
+		t.Fatalf("Lur bytes = %d, want 21", got)
+	}
+}
+
+func TestCollectWithoutCustomLanguagesMakesNoTreeCall(t *testing.T) {
+	f := newFake(t)
+	snap, err := run(t, f, collect.Options{Traffic: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := f.treeCalls.Load(); n != 0 {
+		t.Fatalf("tree calls = %d", n)
+	}
+	if got := langBytes(repoByName(t, snap, "me/a")); len(got) != 1 {
+		t.Fatalf("languages = %v", got)
+	}
+}
+
+func TestCollectCustomLanguagesSkipsRepositoryWithoutDefaultBranch(t *testing.T) {
+	f := newFake(t)
+	empty := repoNode("R_1", "me/empty", nil)
+	delete(empty, "defaultBranchRef")
+	f.repoPages = map[string]map[string]any{"": repoPage(false, "", empty)}
+	snap, err := run(t, f, collect.Options{CustomLanguages: lurLanguage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := f.treeCalls.Load(); n != 0 || len(snap.Errors) != 0 {
+		t.Fatalf("tree calls = %d, errors = %+v", n, snap.Errors)
+	}
+}
+
+func TestCollectCustomLanguagesTruncatedTreeIsPartial(t *testing.T) {
+	f := newFake(t)
+	f.trees = map[string]map[string]any{
+		"me/a|main":  treePage(true, blobEntry("a.lur", 100)),
+		"me/b|main":  treePage(false, blobEntry("b.lur", 9)),
+		"me/c|main":  treePage(false),
+		"org/z|main": treePage(false),
+	}
+	snap, err := run(t, f, collect.Options{CustomLanguages: lurLanguage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Errors) != 1 || snap.Errors[0].Repo != "me/a" || snap.Errors[0].Stage != "custom-languages" {
+		t.Fatalf("errors = %+v", snap.Errors)
+	}
+	if strings.Contains(snap.Errors[0].Message, "me/") || !strings.Contains(snap.Errors[0].Message, "truncated") {
+		t.Fatalf("message = %q", snap.Errors[0].Message)
+	}
+	if got := langBytes(repoByName(t, snap, "me/a")); got["Lur"] != 0 || got["Go"] != 1000 {
+		t.Fatalf("me/a languages = %v, want only the GitHub ones", got)
+	}
+	if got := langBytes(repoByName(t, snap, "me/b")); got["Lur"] != 9 {
+		t.Fatalf("me/b languages = %v", got)
+	}
+}
+
+func TestCollectCustomLanguagesErrorsCarryNoRepositoryName(t *testing.T) {
+	h := leakHandler(func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"message":"boom"}`)
+	})
+	snap, err := collectLeak(t, h, collect.Options{CustomLanguages: lurLanguage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Errors) != 1 || snap.Errors[0].Stage != "custom-languages" || snap.Errors[0].Repo != "alice/"+secretRepo {
+		t.Fatalf("errors = %+v", snap.Errors)
+	}
+	assertNoRepoName(t, snap.Errors[0].Message)
+	if !strings.Contains(snap.Errors[0].Message, "500") {
+		t.Fatalf("message lost the status: %q", snap.Errors[0].Message)
+	}
+}
+
+func TestCollectCustomLanguagesRateLimitIsFatal(t *testing.T) {
+	h := leakHandler(func(w http.ResponseWriter) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
+	})
+	_, err := collectLeak(t, h, collect.Options{CustomLanguages: lurLanguage})
+	var rl *github.RateLimitError
+	if !errors.As(err, &rl) {
+		t.Fatalf("err = %v, want *github.RateLimitError", err)
 	}
 	assertNoRepoName(t, err.Error())
 }

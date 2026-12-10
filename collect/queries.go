@@ -12,6 +12,7 @@ const repoFields = `
         stargazerCount
         forkCount
         viewerPermission
+        defaultBranchRef { name }
         languages(first: 100, orderBy: {field: SIZE, direction: DESC}) {
           totalCount
           edges { size node { name } }
@@ -135,7 +136,10 @@ type apiRepo struct {
 	StargazerCount   int    `json:"stargazerCount"`
 	ForkCount        int    `json:"forkCount"`
 	ViewerPermission string `json:"viewerPermission"`
-	Languages        struct {
+	DefaultBranchRef *struct {
+		Name string `json:"name"`
+	} `json:"defaultBranchRef"`
+	Languages struct {
 		Edges []struct {
 			Size int64 `json:"size"`
 			Node struct {

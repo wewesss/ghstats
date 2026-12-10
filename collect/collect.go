@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/go-github/v93/github"
 
+	"github.com/wewesss/ghstats/config"
 	"github.com/wewesss/ghstats/internal/ghapi"
 	"github.com/wewesss/ghstats/snapshot"
 )
@@ -23,14 +24,15 @@ const (
 )
 
 type Options struct {
-	Token        string
-	GraphQLURL   string
-	RESTURL      string
-	Affiliations []string
-	Traffic      bool
-	Concurrency  int
-	HTTPClient   *http.Client
-	Now          func() time.Time
+	Token           string
+	GraphQLURL      string
+	RESTURL         string
+	Affiliations    []string
+	Traffic         bool
+	CustomLanguages []config.CustomLanguage
+	Concurrency     int
+	HTTPClient      *http.Client
+	Now             func() time.Time
 }
 
 type collector struct {
@@ -38,6 +40,7 @@ type collector struct {
 	gh          *github.Client
 	affiliation []string
 	concurrency int
+	branches    map[string]string
 }
 
 func Collect(ctx context.Context, opts Options) (snapshot.Snapshot, error) {
@@ -62,7 +65,7 @@ func Collect(ctx context.Context, opts Options) (snapshot.Snapshot, error) {
 		affiliation: opts.Affiliations,
 		concurrency: opts.Concurrency,
 	}
-	if opts.Traffic {
+	if opts.Traffic || len(opts.CustomLanguages) > 0 {
 		ghOpts := []github.ClientOptionsFunc{github.WithHTTPClient(opts.HTTPClient)}
 		if opts.Token != "" {
 			ghOpts = append(ghOpts, github.WithAuthToken(opts.Token))
@@ -103,6 +106,14 @@ func Collect(ctx context.Context, opts Options) (snapshot.Snapshot, error) {
 		snap.Errors = appendErrors(snap.Errors, trafficErrs)
 	}
 
+	if len(opts.CustomLanguages) > 0 {
+		customErrs, err := c.fetchCustomLanguages(ctx, repos, opts.CustomLanguages)
+		if err != nil {
+			return snapshot.Snapshot{}, err
+		}
+		snap.Errors = appendErrors(snap.Errors, customErrs)
+	}
+
 	snap.Repos = repos
 	return snap, nil
 }
@@ -122,9 +133,10 @@ type pendingReleases struct {
 }
 
 type repoSet struct {
-	repos   []snapshot.Repo
-	pending []pendingReleases
-	seen    map[string]bool
+	repos    []snapshot.Repo
+	pending  []pendingReleases
+	seen     map[string]bool
+	branches map[string]string
 }
 
 func (s *repoSet) add(n apiRepo) {
@@ -132,6 +144,9 @@ func (s *repoSet) add(n apiRepo) {
 		return
 	}
 	s.seen[n.ID] = true
+	if n.DefaultBranchRef != nil {
+		s.branches[n.ID] = n.DefaultBranchRef.Name
+	}
 	s.repos = append(s.repos, toRepo(n))
 	if n.Releases.PageInfo.HasNextPage {
 		s.pending = append(s.pending, pendingReleases{repo: len(s.repos) - 1, cursor: n.Releases.PageInfo.EndCursor})
@@ -144,7 +159,7 @@ func rateLimitErr(resetAt time.Time) error {
 }
 
 func (c *collector) fetchRepos(ctx context.Context, viewer *snapshot.Viewer) ([]snapshot.Repo, []pendingReleases, []*snapshot.RepoError, error) {
-	set := &repoSet{repos: []snapshot.Repo{}, seen: map[string]bool{}}
+	set := &repoSet{repos: []snapshot.Repo{}, seen: map[string]bool{}, branches: map[string]string{}}
 	cursor := ""
 	for {
 		vars := map[string]any{"aff": c.affiliation, "cursor": nil}
@@ -183,6 +198,7 @@ func (c *collector) fetchRepos(ctx context.Context, viewer *snapshot.Viewer) ([]
 		}
 	}
 	repos, pending := set.repos, set.pending
+	c.branches = set.branches
 
 	order := make([]int, len(repos))
 	for i := range order {
@@ -368,6 +384,79 @@ func (c *collector) fetchTraffic(ctx context.Context, repos []snapshot.Repo) ([]
 		return nil, fmt.Errorf("collect: traffic: %w", err)
 	}
 	return errs, nil
+}
+
+func (c *collector) fetchCustomLanguages(ctx context.Context, repos []snapshot.Repo, langs []config.CustomLanguage) ([]*snapshot.RepoError, error) {
+	errs := make([]*snapshot.RepoError, len(repos))
+	err := forEach(ctx, len(repos), c.concurrency, func(ctx context.Context, i int) error {
+		repo := &repos[i]
+		branch := c.branches[repo.ID]
+		if branch == "" {
+			return nil
+		}
+		sizes, err := c.customSizes(ctx, repo, branch, langs)
+		if err != nil {
+			err = sanitize(err)
+			if isFatal(ctx, err) {
+				return err
+			}
+			errs[i] = &snapshot.RepoError{Repo: repo.NameWithOwner, Stage: "custom-languages", Message: err.Error()}
+			return nil
+		}
+		for j, l := range langs {
+			if sizes[j] == 0 {
+				continue
+			}
+			k := slices.IndexFunc(repo.Languages, func(e snapshot.LanguageSize) bool { return e.Name == l.Name })
+			if k >= 0 {
+				repo.Languages[k].Bytes += sizes[j]
+			} else {
+				repo.Languages = append(repo.Languages, snapshot.LanguageSize{Name: l.Name, Bytes: sizes[j]})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("collect: custom languages: %w", err)
+	}
+	return errs, nil
+}
+
+func (c *collector) customSizes(ctx context.Context, repo *snapshot.Repo, branch string, langs []config.CustomLanguage) ([]int64, error) {
+	_, name, _ := strings.Cut(repo.NameWithOwner, "/")
+	tree, _, err := c.gh.Git.GetTree(ctx, repo.Owner, name, branch, true)
+	if err != nil {
+		return nil, err
+	}
+	if tree.GetTruncated() {
+		return nil, errors.New("repository tree is truncated")
+	}
+	var rules attributes
+	for _, e := range tree.Entries {
+		if e.GetType() == "blob" && e.GetPath() == ".gitattributes" {
+			data, _, err := c.gh.Git.GetBlobRaw(ctx, repo.Owner, name, e.GetSHA())
+			if err != nil {
+				return nil, err
+			}
+			rules = parseAttributes(data)
+			break
+		}
+	}
+	sizes := make([]int64, len(langs))
+	for _, e := range tree.Entries {
+		if e.GetType() != "blob" {
+			continue
+		}
+		file := strings.ToLower(e.GetPath())
+		j := slices.IndexFunc(langs, func(l config.CustomLanguage) bool {
+			return slices.ContainsFunc(l.Extensions, func(ext string) bool { return strings.HasSuffix(file, strings.ToLower(ext)) })
+		})
+		if j < 0 || rules.excluded(e.GetPath()) {
+			continue
+		}
+		sizes[j] += int64(e.GetSize())
+	}
+	return sizes, nil
 }
 
 func dayCounts(data []*github.TrafficData) []snapshot.DayCount {

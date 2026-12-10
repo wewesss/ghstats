@@ -50,6 +50,12 @@ type Languages struct {
 	HiddenShare string             `yaml:"hidden_share"`
 	MaxVisible  int                `yaml:"max_visible"`
 	OtherLabel  string             `yaml:"other_label"`
+	Custom      []CustomLanguage   `yaml:"custom,omitempty"`
+}
+
+type CustomLanguage struct {
+	Name       string   `yaml:"name"`
+	Extensions []string `yaml:"extensions"`
 }
 
 type Distribution struct {
@@ -163,6 +169,24 @@ func (c Config) Validate() error {
 	}
 	if c.Languages.OtherLabel == "" {
 		fail("languages.other_label: must not be empty")
+	}
+	seenCustom := make(map[string]bool, len(c.Languages.Custom))
+	for i, l := range c.Languages.Custom {
+		if strings.TrimSpace(l.Name) == "" {
+			fail("languages.custom[%d].name: must not be empty", i)
+		} else if lname := strings.ToLower(l.Name); seenCustom[lname] {
+			fail("languages.custom[%d].name: %q is defined more than once (names are case-insensitive)", i, l.Name)
+		} else {
+			seenCustom[lname] = true
+		}
+		if len(l.Extensions) == 0 {
+			fail("languages.custom[%d].extensions: must list at least one extension", i)
+		}
+		for j, ext := range l.Extensions {
+			if len(ext) < 2 || !strings.HasPrefix(ext, ".") {
+				fail("languages.custom[%d].extensions[%d]: %q must start with \".\" followed by a name", i, j, ext)
+			}
+		}
 	}
 	c.Render.validate(fail)
 	c.Profile.validate(fail)
